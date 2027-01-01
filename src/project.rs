@@ -1,10 +1,10 @@
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
-use crate::config::{AppConfig, OutputMode, DEFAULT_WINDOWS_FONT_PATH};
+use crate::config::{default_font_path, AppConfig, OutputMode};
 use crate::io::sanitize_filename;
 
 /// File extension used for saved `cert-gen` project files.
@@ -106,7 +106,7 @@ impl Default for ProjectFile {
             event_name: String::new(),
             template_preset_id: None,
             template_path: None,
-            font_path: DEFAULT_WINDOWS_FONT_PATH.to_string(),
+            font_path: default_font_path(),
             output_dir: None,
             participants_text: String::new(),
             pos_x_ratio: 0.50,
@@ -173,6 +173,10 @@ impl ProjectFile {
     }
 
     /// Saves this project as a pretty JSON `.certproj` file.
+    ///
+    /// Paths located inside the project file's directory are written as relative paths
+    /// using forward slashes (`/`) so the project folder can be moved freely between
+    /// Windows and macOS.
     pub fn save_to_path(&self, path: &Path) -> Result<()> {
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
@@ -180,9 +184,60 @@ impl ProjectFile {
                     .with_context(|| format!("無法建立專案資料夾：{}", parent.display()))?;
             }
         }
-        let json = serde_json::to_string_pretty(self).context("無法序列化專案檔")?;
+        let mut portable = self.clone();
+        if let Some(parent) = path.parent() {
+            let base = if parent.as_os_str().is_empty() {
+                Path::new(".")
+            } else {
+                parent
+            };
+            portable.template_path = portable
+                .template_path
+                .as_deref()
+                .map(|p| make_portable_path(base, p));
+            portable.output_dir = portable
+                .output_dir
+                .as_deref()
+                .map(|p| make_portable_path(base, p));
+            if !portable.font_path.trim().is_empty() {
+                portable.font_path = make_portable_path(base, &portable.font_path);
+            }
+        }
+        let json = serde_json::to_string_pretty(&portable).context("無法序列化專案檔")?;
         fs::write(path, json).with_context(|| format!("無法儲存專案檔：{}", path.display()))?;
         Ok(())
+    }
+
+    /// Resolves `template_path` relative to `project_path`'s parent directory, handling
+    /// cross-platform separators and falling back to a sibling file with the same name.
+    pub fn resolve_template_path(&self, project_path: Option<&Path>) -> Option<PathBuf> {
+        let raw = self.template_path.as_deref()?;
+        resolve_portable_path(project_path.and_then(|p| p.parent()), raw)
+    }
+
+    /// Resolves `font_path` relative to `project_path`'s parent directory.
+    pub fn resolve_font_path(&self, project_path: Option<&Path>) -> Option<PathBuf> {
+        resolve_portable_path(project_path.and_then(|p| p.parent()), &self.font_path)
+    }
+
+    /// Resolves `output_dir` relative to `project_path`'s parent directory.
+    /// Returns `None` if unset or if it is an absolute path from another operating system.
+    pub fn resolve_output_dir(&self, project_path: Option<&Path>) -> Option<PathBuf> {
+        let raw = self.output_dir.as_deref()?.trim();
+        if raw.is_empty() {
+            return None;
+        }
+        if is_foreign_abs_path(raw) {
+            return None;
+        }
+        let normalized = normalize_separators_for_current_os(raw);
+        let p = PathBuf::from(&normalized);
+        if p.is_relative() {
+            if let Some(dir) = project_path.and_then(|pp| pp.parent()) {
+                return Some(dir.join(p));
+            }
+        }
+        Some(p)
     }
 
     /// Returns a friendly output filename derived from `event_name` (or `certificates`).
@@ -197,6 +252,127 @@ impl ProjectFile {
             OutputMode::Zip => "zip",
         };
         format!("{base}.{ext}")
+    }
+}
+
+/// Returns `true` if `raw` looks like a Windows absolute path (e.g. `C:\...`, `C:/...`, or `\\server\...`).
+pub fn is_windows_abs_path(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    if bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes[2] == b'\\' || bytes[2] == b'/')
+    {
+        return true;
+    }
+    raw.starts_with(r"\\")
+}
+
+/// Returns `true` if `raw` looks like a Unix/macOS absolute path (starts with `/`).
+pub fn is_unix_abs_path(raw: &str) -> bool {
+    raw.starts_with('/')
+}
+
+/// Returns `true` if `raw` is an absolute path belonging to a different OS family.
+pub fn is_foreign_abs_path(raw: &str) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        is_unix_abs_path(raw)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        is_windows_abs_path(raw)
+    }
+}
+
+/// Extracts the final filename component across both `/` and `\` separators.
+pub fn extract_portable_filename(raw: &str) -> Option<&str> {
+    raw.rsplit(['/', '\\']).find(|seg| !seg.is_empty())
+}
+
+/// Converts backslashes to forward slashes on Unix/macOS so Windows-saved relative paths resolve.
+fn normalize_separators_for_current_os(raw: &str) -> String {
+    #[cfg(target_os = "windows")]
+    {
+        raw.to_string()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        raw.replace('\\', "/")
+    }
+}
+
+/// Formats `target_raw` as a forward-slash relative path if it resides inside `base_dir`.
+/// Otherwise returns it normalized (if already relative) or unchanged (if external absolute).
+pub fn make_portable_path(base_dir: &Path, target_raw: &str) -> String {
+    let trimmed = target_raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+
+    let target_path = Path::new(trimmed);
+    if target_path.is_relative() && !is_windows_abs_path(trimmed) && !is_unix_abs_path(trimmed) {
+        return trimmed.replace('\\', "/");
+    }
+
+    if let Ok(rel) = target_path.strip_prefix(base_dir) {
+        return rel.to_string_lossy().replace('\\', "/");
+    }
+
+    if let (Ok(canon_base), Ok(canon_target)) =
+        (fs::canonicalize(base_dir), fs::canonicalize(target_path))
+    {
+        if let Ok(rel) = canon_target.strip_prefix(&canon_base) {
+            return rel.to_string_lossy().replace('\\', "/");
+        }
+    }
+
+    trimmed.to_string()
+}
+
+/// Resolves a stored project path across Windows and macOS.
+///
+/// - If `raw` is a foreign OS absolute path (e.g. `C:\Users\...\bg.png` on macOS),
+///   checks whether a file with the same filename exists directly next to the `.certproj`.
+/// - If `raw` is a relative path (with `/` or `\`), resolves it relative to `project_dir`.
+/// - If `raw` is a native absolute path that does not exist, also checks for a sibling file
+///   with the same filename inside `project_dir`.
+pub fn resolve_portable_path(project_dir: Option<&Path>, raw: &str) -> Option<PathBuf> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    if is_foreign_abs_path(trimmed) {
+        if let (Some(dir), Some(fname)) = (project_dir, extract_portable_filename(trimmed)) {
+            let sibling = dir.join(fname);
+            if sibling.exists() {
+                return Some(sibling);
+            }
+        }
+        return None;
+    }
+
+    let normalized = normalize_separators_for_current_os(trimmed);
+    let candidate = PathBuf::from(&normalized);
+
+    if candidate.is_absolute() {
+        if candidate.exists() {
+            return Some(candidate);
+        }
+        if let (Some(dir), Some(fname)) = (project_dir, extract_portable_filename(trimmed)) {
+            let sibling = dir.join(fname);
+            if sibling.exists() {
+                return Some(sibling);
+            }
+        }
+        return Some(candidate);
+    }
+
+    if let Some(dir) = project_dir {
+        Some(dir.join(candidate))
+    } else {
+        Some(candidate)
     }
 }
 
@@ -258,5 +434,76 @@ mod tests {
             assert!((0.01..=0.30).contains(&t.font_size_ratio));
             assert!((0.10..=0.98).contains(&t.max_text_width_ratio));
         }
+    }
+
+    #[test]
+    fn detects_windows_and_unix_abs_paths() {
+        assert!(is_windows_abs_path(r"C:\Users\Alex\bg.png"));
+        assert!(is_windows_abs_path("D:/cert/bg.png"));
+        assert!(is_windows_abs_path(r"\\server\share\bg.png"));
+        assert!(!is_windows_abs_path("assets/bg.png"));
+        assert!(!is_windows_abs_path("/Users/alex/bg.png"));
+
+        assert!(is_unix_abs_path("/Users/alex/bg.png"));
+        assert!(!is_unix_abs_path("assets/bg.png"));
+        assert!(!is_unix_abs_path(r"C:\Users\Alex\bg.png"));
+    }
+
+    #[test]
+    fn extract_portable_filename_supports_both_separators() {
+        assert_eq!(
+            extract_portable_filename(r"C:\Users\Alex\cert\template.png"),
+            Some("template.png")
+        );
+        assert_eq!(
+            extract_portable_filename("/Users/alex/cert/template.png"),
+            Some("template.png")
+        );
+        assert_eq!(extract_portable_filename(r"assets\bg.png"), Some("bg.png"));
+    }
+
+    #[test]
+    fn make_portable_path_relativizes_and_normalizes_separators() {
+        let base = Path::new("/tmp/my_cert_project");
+        assert_eq!(
+            make_portable_path(base, "/tmp/my_cert_project/assets/bg.png"),
+            "assets/bg.png"
+        );
+        assert_eq!(make_portable_path(base, r"assets\bg.png"), "assets/bg.png");
+        assert_eq!(
+            make_portable_path(base, "/other/dir/font.ttf"),
+            "/other/dir/font.ttf"
+        );
+    }
+
+    #[test]
+    fn resolve_portable_path_handles_windows_relative_and_sibling_fallback() {
+        let dir = std::env::temp_dir().join("cert_gen_portable_test");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp dir");
+        let sibling_bg = dir.join("bg.png");
+        fs::write(&sibling_bg, b"fake").expect("write dummy bg");
+
+        // Foreign Windows absolute path falls back to sibling file inside project dir.
+        #[cfg(not(target_os = "windows"))]
+        {
+            let resolved = resolve_portable_path(Some(&dir), r"C:\Users\Alex\Desktop\bg.png");
+            assert_eq!(resolved, Some(sibling_bg.clone()));
+
+            // Windows-style relative path resolves cleanly with forward slashes.
+            let rel = resolve_portable_path(Some(&dir), r"sub\bg.png");
+            assert_eq!(rel, Some(dir.join("sub/bg.png")));
+
+            // Foreign output_dir returns None so the app falls back to portable output dir.
+            let p = ProjectFile {
+                output_dir: Some(r"C:\Users\Alex\out".to_string()),
+                ..Default::default()
+            };
+            assert!(p
+                .resolve_output_dir(Some(&dir.join("a.certproj")))
+                .is_none());
+        }
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

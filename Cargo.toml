@@ -1,8 +1,8 @@
 [package]
 name = "cert-gen"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
-description = "Zero-install portable Windows desktop app for batch-generating event certificates."
+description = "Zero-install portable Windows and macOS desktop app for batch-generating event certificates."
 license = "MIT"
 
 [dependencies]

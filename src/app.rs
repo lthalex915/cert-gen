@@ -5,8 +5,8 @@ use std::sync::mpsc::{self, Receiver};
 use std::sync::Arc;
 use std::thread;
 
-use ab_glyph::FontArc;
-use anyhow::{Context, Result};
+use ab_glyph::{FontArc, FontVec};
+use anyhow::Result;
 use egui::{
     Color32, ColorImage, FontData, FontDefinitions, FontFamily, Frame, Margin, Pos2, Rect,
     Rounding, Sense, Stroke, TextureHandle, TextureOptions, Vec2,
@@ -14,7 +14,7 @@ use egui::{
 use image::RgbaImage;
 use rfd::FileDialog;
 
-use crate::config::{candidate_ui_font_paths, AppConfig, OutputMode};
+use crate::config::{candidate_ui_font_paths, portable_root_dir, AppConfig, OutputMode};
 use crate::io::{parse_participant_lines, read_participants_from_xlsx};
 use crate::project::{builtin_templates, ProjectFile, ProjectTemplate, PROJECT_FILE_EXT};
 use crate::renderer::{draw_centered_name, export_pdf, export_zip, load_font_arc, RenderOptions};
@@ -138,12 +138,25 @@ impl CertGenApp {
             if let Ok(font) = load_font_arc(&font_path) {
                 app.loaded_font = Some(Arc::new(font));
             }
-        } else if let Some(fallback) = candidate_ui_font_paths().into_iter().find(|p| p.exists()) {
-            if let Ok(font) = load_font_arc(&fallback) {
-                app.loaded_font = Some(Arc::new(font));
-                app.config.font_path = fallback.to_string_lossy().to_string();
-                app.project.font_path = app.config.font_path.clone();
-                app.wizard_project.font_path = app.config.font_path.clone();
+        }
+        if app.loaded_font.is_none() {
+            for fallback in candidate_ui_font_paths() {
+                if fallback.exists() {
+                    if let Ok(font) = load_font_arc(&fallback) {
+                        app.loaded_font = Some(Arc::new(font));
+                        app.config.font_path = fallback.to_string_lossy().to_string();
+                        app.project.font_path = app.config.font_path.clone();
+                        app.wizard_project.font_path = app.config.font_path.clone();
+                        break;
+                    }
+                }
+            }
+        }
+
+        // Allow opening a .certproj file directly via command-line argument (both Windows & macOS).
+        if let Some(arg_path) = std::env::args_os().nth(1).map(PathBuf::from) {
+            if arg_path.is_file() {
+                app.open_project_path(&arg_path);
             }
         }
 
@@ -196,20 +209,44 @@ impl CertGenApp {
         self.preview_texture = None;
         self.preview_dirty = true;
 
-        if let Some(ref tpl_path) = self.project.template_path.clone() {
-            let p = PathBuf::from(tpl_path);
-            if p.exists() {
-                self.load_template(&p);
+        let proj_path_ref = self.current_project_path.as_deref();
+        let resolved_tpl = self.project.resolve_template_path(proj_path_ref);
+        let resolved_font = self.project.resolve_font_path(proj_path_ref);
+
+        if let Some(resolved_tpl) = resolved_tpl {
+            if resolved_tpl.exists() {
+                self.load_template(&resolved_tpl);
             } else {
-                self.error_message = Some(format!("找不到證書底圖：{}", p.display()));
+                self.error_message = Some(format!(
+                    "找不到證書底圖：{}（若此專案從其他平台移轉，請重新選擇底圖）",
+                    resolved_tpl.display()
+                ));
             }
+        } else if self.project.template_path.is_some() {
+            self.error_message = Some(
+                "找不到原本的證書底圖（此專案檔來自其他作業系統），請點選左側「選擇底圖圖片...」重新指定。"
+                    .to_string(),
+            );
         }
 
-        let font_p = PathBuf::from(&self.project.font_path);
-        if font_p.exists() {
-            self.load_render_font(&font_p);
-        } else if let Some(fallback) = candidate_ui_font_paths().into_iter().find(|p| p.exists()) {
-            self.load_render_font(&fallback);
+        let mut font_loaded = false;
+        if let Some(resolved_font) = resolved_font {
+            if resolved_font.exists() && load_font_arc(&resolved_font).is_ok() {
+                self.load_render_font(&resolved_font);
+                font_loaded = true;
+            }
+        }
+        if !font_loaded {
+            for fallback in candidate_ui_font_paths() {
+                if fallback.exists() {
+                    if let Ok(font) = load_font_arc(&fallback) {
+                        self.loaded_font = Some(Arc::new(font));
+                        self.project.font_path = fallback.to_string_lossy().to_string();
+                        self.preview_dirty = true;
+                        break;
+                    }
+                }
+            }
         }
     }
 
@@ -392,15 +429,13 @@ impl CertGenApp {
     }
 
     fn resolve_output_dir(&self) -> Result<PathBuf> {
-        if let Some(ref dir) = self.project.output_dir {
-            let p = PathBuf::from(dir);
-            if !dir.trim().is_empty() {
-                return Ok(p);
-            }
+        if let Some(dir) = self
+            .project
+            .resolve_output_dir(self.current_project_path.as_deref())
+        {
+            return Ok(dir);
         }
-        let exe_path = std::env::current_exe().context("無法取得執行檔路徑")?;
-        let exe_dir = exe_path.parent().context("無法取得執行檔所在資料夾")?;
-        Ok(exe_dir.join("output"))
+        Ok(portable_root_dir()?.join("output"))
     }
 
     fn start_export(&mut self) {
@@ -1012,7 +1047,7 @@ impl CertGenApp {
             self.wizard_project
                 .output_dir
                 .as_deref()
-                .unwrap_or("預設：執行檔旁的 output 資料夾"),
+                .unwrap_or("預設：程式旁的 output 資料夾"),
         );
         ui.add_space(14.0);
 
@@ -1240,7 +1275,7 @@ impl CertGenApp {
                         .project
                         .output_dir
                         .as_deref()
-                        .unwrap_or("預設：執行檔旁的 output 資料夾");
+                        .unwrap_or("預設：程式旁的 output 資料夾");
                     ui.small(out_label);
                     ui.add_space(10.0);
 
@@ -1433,6 +1468,9 @@ fn setup_cjk_ui_fonts(ctx: &egui::Context, preferred_font_path: &str) {
 
     for path in candidates {
         if let Ok(bytes) = fs::read(&path) {
+            if FontVec::try_from_vec_and_index(bytes.clone(), 0).is_err() {
+                continue;
+            }
             let mut fonts = FontDefinitions::default();
             let mut data = FontData::from_owned(bytes);
             data.index = 0;

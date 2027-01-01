@@ -5,7 +5,33 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
 /// Windows default Traditional Chinese bold font (Microsoft JhengHei Bold).
+#[allow(dead_code)]
 pub const DEFAULT_WINDOWS_FONT_PATH: &str = r"C:\Windows\Fonts\msjhbd.ttc";
+
+/// Returns the preferred default CJK font path for the current operating system.
+pub fn default_font_path() -> String {
+    #[cfg(target_os = "windows")]
+    {
+        DEFAULT_WINDOWS_FONT_PATH.to_string()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        candidate_ui_font_paths()
+            .into_iter()
+            .find(|p| p.exists())
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_else(|| {
+                #[cfg(target_os = "macos")]
+                {
+                    "/System/Library/Fonts/PingFang.ttc".to_string()
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    "/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc".to_string()
+                }
+            })
+    }
+}
 
 /// Output export format selected by the user.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -26,7 +52,8 @@ impl OutputMode {
     }
 }
 
-/// Persistent portable configuration stored in `config.json` next to the executable.
+/// Persistent portable configuration stored in `config.json` next to the executable
+/// (or next to the `.app` bundle on macOS).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
@@ -55,7 +82,7 @@ impl Default for AppConfig {
     fn default() -> Self {
         Self {
             template_path: None,
-            font_path: DEFAULT_WINDOWS_FONT_PATH.to_string(),
+            font_path: default_font_path(),
             output_dir: None,
             pos_x_ratio: 0.5,
             pos_y_ratio: 0.5,
@@ -67,6 +94,40 @@ impl Default for AppConfig {
             recent_projects: Vec::new(),
         }
     }
+}
+
+/// Resolves the portable data root directory for the running executable.
+///
+/// On Windows and Linux this is the folder containing the executable.
+/// On macOS, if running inside a `.app` bundle (`.../App.app/Contents/MacOS/app`),
+/// this returns the folder containing `App.app` so `config.json` and `output/`
+/// remain visible in Finder and portable alongside the bundle.
+pub fn portable_root_from_exe_path(exe_path: &Path) -> Result<PathBuf> {
+    let exe_dir = exe_path.parent().context("無法取得執行檔所在資料夾")?;
+
+    if exe_dir.file_name().and_then(|s| s.to_str()) == Some("MacOS") {
+        if let Some(contents_dir) = exe_dir.parent() {
+            if contents_dir.file_name().and_then(|s| s.to_str()) == Some("Contents") {
+                if let Some(app_bundle) = contents_dir.parent() {
+                    if app_bundle.extension().and_then(|s| s.to_str()) == Some("app") {
+                        if let Some(bundle_parent) = app_bundle.parent() {
+                            if !bundle_parent.as_os_str().is_empty() {
+                                return Ok(bundle_parent.to_path_buf());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(exe_dir.to_path_buf())
+}
+
+/// Returns the portable root directory for the currently running binary.
+pub fn portable_root_dir() -> Result<PathBuf> {
+    let exe_path = std::env::current_exe().context("無法取得執行檔路徑")?;
+    portable_root_from_exe_path(&exe_path)
 }
 
 impl AppConfig {
@@ -82,14 +143,12 @@ impl AppConfig {
         self
     }
 
-    /// Returns the absolute path to `config.json` next to the running executable.
+    /// Returns the absolute path to `config.json` in the portable root directory.
     pub fn config_file_path() -> Result<PathBuf> {
-        let exe_path = std::env::current_exe().context("無法取得執行檔路徑")?;
-        let exe_dir = exe_path.parent().context("無法取得執行檔所在資料夾")?;
-        Ok(exe_dir.join("config.json"))
+        Ok(portable_root_dir()?.join("config.json"))
     }
 
-    /// Loads `config.json` next to the executable, falling back to defaults if missing or invalid.
+    /// Loads `config.json` next to the executable (or `.app` bundle), falling back to defaults if missing or invalid.
     pub fn load() -> Self {
         let Ok(path) = Self::config_file_path() else {
             return Self::default();
@@ -104,7 +163,7 @@ impl AppConfig {
         Ok(parsed.sanitized())
     }
 
-    /// Saves configuration to `config.json` next to the executable.
+    /// Saves configuration to `config.json` in the portable root directory.
     pub fn save(&self) -> Result<()> {
         let path = Self::config_file_path()?;
         self.save_to_path(&path)
@@ -142,7 +201,19 @@ pub fn candidate_ui_font_paths() -> Vec<PathBuf> {
             PathBuf::from(r"C:\Windows\Fonts\mingliu.ttc"),
         ]
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "macos")]
+    {
+        vec![
+            PathBuf::from("/System/Library/Fonts/PingFang.ttc"),
+            PathBuf::from("/System/Library/Fonts/STHeiti Medium.ttc"),
+            PathBuf::from("/System/Library/Fonts/STHeiti Light.ttc"),
+            PathBuf::from("/System/Library/Fonts/Hiragino Sans GB.ttc"),
+            PathBuf::from("/System/Library/Fonts/Supplemental/Songti.ttc"),
+            PathBuf::from("/System/Library/Fonts/Supplemental/Arial Unicode.ttf"),
+            PathBuf::from("/Library/Fonts/Arial Unicode.ttf"),
+        ]
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     {
         vec![
             PathBuf::from("/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc"),
@@ -192,5 +263,19 @@ mod tests {
         assert!((restored.pos_x_ratio - 0.42).abs() < 1e-6);
         assert!((restored.pos_y_ratio - 0.61).abs() < 1e-6);
         assert_eq!(restored.output_mode, OutputMode::Zip);
+    }
+
+    #[test]
+    fn portable_root_detects_macos_app_bundle() {
+        let exe = Path::new("/Volumes/USB/CertTool/cert-gen.app/Contents/MacOS/cert-gen");
+        let root = portable_root_from_exe_path(exe).expect("resolve app bundle root");
+        assert_eq!(root, PathBuf::from("/Volumes/USB/CertTool"));
+    }
+
+    #[test]
+    fn portable_root_uses_exe_dir_for_standalone_binary() {
+        let exe = Path::new("/opt/cert-gen/cert-gen");
+        let root = portable_root_from_exe_path(exe).expect("resolve binary root");
+        assert_eq!(root, PathBuf::from("/opt/cert-gen"));
     }
 }

@@ -15,8 +15,12 @@ permissions:
 
 jobs:
   check:
-    name: Format, Clippy & Test (windows-latest)
-    runs-on: windows-latest
+    name: Format, Clippy & Test (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
 
@@ -37,8 +41,8 @@ jobs:
       - name: Run unit tests
         run: cargo test
 
-  release:
-    name: Build & Publish Windows Portable Release
+  build-windows:
+    name: Build Windows Portable (x64)
     needs: check
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: windows-latest
@@ -80,6 +84,128 @@ jobs:
           Copy-Item "target/release/cert-gen.exe" "dist/$exeName"
           Compress-Archive -Path "dist/$exeName" -DestinationPath "dist/$zipName" -Force
 
+      - name: Upload Windows artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-artifacts
+          path: dist/*
+
+  build-macos:
+    name: Build macOS Portable (Universal)
+    needs: check
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain with Universal targets
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin, x86_64-apple-darwin
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Verify tag matches Cargo.toml version
+        shell: bash
+        run: |
+          TAG="${{ github.ref_name }}"
+          TAG_VERSION="${TAG#v}"
+          CARGO_VERSION="$(grep -E '^version[[:space:]]*=' Cargo.toml | head -n1 | sed -E 's/.*"([^"]+)".*/\1/')"
+          if [[ "$TAG_VERSION" != "$CARGO_VERSION" ]]; then
+            echo "Tag version ($TAG_VERSION) does not match Cargo.toml version ($CARGO_VERSION)" >&2
+            exit 1
+          fi
+          echo "Verified version match: $CARGO_VERSION"
+
+      - name: Build Apple Silicon release binary
+        run: cargo build --release --locked --target aarch64-apple-darwin
+
+      - name: Build Intel release binary
+        run: cargo build --release --locked --target x86_64-apple-darwin
+
+      - name: Create Universal .app bundle and ZIP
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="${{ github.ref_name }}"
+          VERSION="${TAG#v}"
+          APP_DIR="dist/cert-gen.app"
+          mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources"
+
+          lipo -create \
+            "target/aarch64-apple-darwin/release/cert-gen" \
+            "target/x86_64-apple-darwin/release/cert-gen" \
+            -output "$APP_DIR/Contents/MacOS/cert-gen"
+          chmod +x "$APP_DIR/Contents/MacOS/cert-gen"
+
+          cat > "$APP_DIR/Contents/Info.plist" <<EOF
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleName</key>
+            <string>cert-gen</string>
+            <key>CFBundleDisplayName</key>
+            <string>cert-gen 證書批次產生器</string>
+            <key>CFBundleIdentifier</key>
+            <string>com.lthalex915.cert-gen</string>
+            <key>CFBundleVersion</key>
+            <string>${VERSION}</string>
+            <key>CFBundleShortVersionString</key>
+            <string>${VERSION}</string>
+            <key>CFBundleExecutable</key>
+            <string>cert-gen</string>
+            <key>CFBundlePackageType</key>
+            <string>APPL</string>
+            <key>LSMinimumSystemVersion</key>
+            <string>11.0</string>
+            <key>NSHighResolutionCapable</key>
+            <true/>
+            <key>CFBundleDocumentTypes</key>
+            <array>
+              <dict>
+                <key>CFBundleTypeName</key>
+                <string>cert-gen Project</string>
+                <key>CFBundleTypeRole</key>
+                <string>Editor</string>
+                <key>CFBundleTypeExtensions</key>
+                <array>
+                  <string>certproj</string>
+                </array>
+              </dict>
+            </array>
+          </dict>
+          </plist>
+          EOF
+
+          codesign --force --deep --sign - "$APP_DIR"
+          ditto -c -k --sequesterRsrc --keepParent "$APP_DIR" "dist/cert-gen-${TAG}-macos-universal.zip"
+
+      - name: Upload macOS artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-artifacts
+          path: dist/cert-gen-*-macos-universal.zip
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: [build-windows, build-macos]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download Windows artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: windows-artifacts
+          path: dist
+
+      - name: Download macOS artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: macos-artifacts
+          path: dist
+
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
@@ -87,3 +213,4 @@ jobs:
           files: |
             dist/cert-gen-${{ github.ref_name }}-windows-x64.exe
             dist/cert-gen-${{ github.ref_name }}-windows-x64.zip
+            dist/cert-gen-${{ github.ref_name }}-macos-universal.zip
