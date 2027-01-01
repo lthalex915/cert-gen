@@ -6,8 +6,7 @@ use ab_glyph::{Font, FontArc, FontVec, PxScale, ScaleFont};
 use anyhow::{Context, Result};
 use image::{ImageFormat, Rgba, RgbaImage};
 use imageproc::drawing::draw_text_mut;
-use printpdf::image_crate::codecs::png::PngDecoder;
-use printpdf::{Image, ImageTransform, Mm, PdfDocument};
+use printpdf::{ColorBits, ColorSpace, Image, ImageTransform, ImageXObject, Mm, PdfDocument, Px};
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipWriter};
 
@@ -189,6 +188,35 @@ pub fn export_zip(
     Ok(())
 }
 
+/// Flattens an RGBA image onto a solid white RGB background (`width * height * 3` bytes).
+///
+/// `printpdf` 0.7 has a broken `SMask` serializer for images with an alpha channel: it sets
+/// `height: img.width` and embeds the mask stream directly instead of as an indirect object
+/// reference, causing PDF viewers to render blank pages. Passing opaque RGB8 data avoids
+/// `SMask` entirely and skips an unnecessary PNG encode/decode round-trip.
+pub fn rgba_to_rgb_on_white(img: &RgbaImage) -> Vec<u8> {
+    let raw = img.as_raw();
+    let mut rgb = Vec::with_capacity((img.width() as usize) * (img.height() as usize) * 3);
+    for px in raw.as_chunks::<4>().0 {
+        let a = u16::from(px[3]);
+        if a == 255 {
+            rgb.push(px[0]);
+            rgb.push(px[1]);
+            rgb.push(px[2]);
+        } else if a == 0 {
+            rgb.push(255);
+            rgb.push(255);
+            rgb.push(255);
+        } else {
+            let inv = 255 - a;
+            rgb.push(((u16::from(px[0]) * a + 255 * inv + 127) / 255) as u8);
+            rgb.push(((u16::from(px[1]) * a + 255 * inv + 127) / 255) as u8);
+            rgb.push(((u16::from(px[2]) * a + 255 * inv + 127) / 255) as u8);
+        }
+    }
+    rgb
+}
+
 /// Converts pixels at the given DPI into millimeters.
 pub fn px_to_mm(px: u32, dpi: f32) -> f32 {
     (px as f32) * 25.4 / dpi.max(1.0)
@@ -205,9 +233,14 @@ pub fn export_pdf(
     on_progress: &mut dyn FnMut(usize, usize),
 ) -> Result<()> {
     anyhow::ensure!(!names.is_empty(), "名單為空，無法匯出 PDF");
+    let safe_dpi = if dpi.is_finite() && dpi >= 1.0 {
+        dpi
+    } else {
+        300.0
+    };
 
-    let page_w_mm = Mm(px_to_mm(template.width(), dpi));
-    let page_h_mm = Mm(px_to_mm(template.height(), dpi));
+    let page_w_mm = Mm(px_to_mm(template.width(), safe_dpi));
+    let page_h_mm = Mm(px_to_mm(template.height(), safe_dpi));
     let (doc, first_page, first_layer) =
         PdfDocument::new("Certificates", page_w_mm, page_h_mm, "Layer 1");
 
@@ -221,9 +254,18 @@ pub fn export_pdf(
 
         let mut rendered = template.clone();
         draw_centered_name(&mut rendered, font, name, opts);
-        let png_bytes = encode_png_bytes(&rendered)?;
-        let decoder = PngDecoder::new(Cursor::new(png_bytes)).context("無法建立 PDF PNG 解碼器")?;
-        let pdf_image = Image::try_from(decoder).context("無法將證書影像嵌入 PDF")?;
+        let rgb_data = rgba_to_rgb_on_white(&rendered);
+        let pdf_image = Image::from(ImageXObject {
+            width: Px(rendered.width() as usize),
+            height: Px(rendered.height() as usize),
+            color_space: ColorSpace::Rgb,
+            bits_per_component: ColorBits::Bit8,
+            interpolate: true,
+            image_data: rgb_data,
+            image_filter: None,
+            smask: None,
+            clipping_bbox: None,
+        });
 
         let layer = doc.get_page(page_idx).get_layer(layer_idx);
         pdf_image.add_to_layer(
@@ -234,7 +276,7 @@ pub fn export_pdf(
                 rotate: None,
                 scale_x: None,
                 scale_y: None,
-                dpi: Some(dpi),
+                dpi: Some(safe_dpi),
             },
         );
         on_progress(idx + 1, total);
@@ -281,5 +323,84 @@ mod tests {
         // 3508 px at 300 DPI ≈ 297.01 mm (A4 landscape width)
         let mm = px_to_mm(3508, 300.0);
         assert!((mm - 297.01).abs() < 0.1);
+    }
+
+    #[test]
+    fn rgba_to_rgb_on_white_composites_alpha_correctly() {
+        let mut img = RgbaImage::new(3, 1);
+        img.put_pixel(0, 0, Rgba([10, 20, 30, 255]));
+        img.put_pixel(1, 0, Rgba([10, 20, 30, 0]));
+        img.put_pixel(2, 0, Rgba([0, 0, 0, 128]));
+
+        let rgb = rgba_to_rgb_on_white(&img);
+        assert_eq!(rgb.len(), 9);
+        assert_eq!(&rgb[0..3], &[10, 20, 30]);
+        assert_eq!(&rgb[3..6], &[255, 255, 255]);
+        // Semi-transparent black over white should be mid-gray (~127).
+        assert!((126..=128).contains(&rgb[6]));
+        assert!((126..=128).contains(&rgb[7]));
+        assert!((126..=128).contains(&rgb[8]));
+    }
+
+    #[test]
+    fn export_pdf_embeds_opaque_rgb_without_broken_smask() {
+        let Some(font_path) = crate::config::candidate_ui_font_paths()
+            .into_iter()
+            .find(|p| p.exists())
+        else {
+            return;
+        };
+        let font = load_font_arc(&font_path).expect("load system font");
+
+        // Non-square RGBA image with semi-transparent pixels reproduces the printpdf 0.7 bug.
+        let mut tpl = RgbaImage::from_pixel(240, 120, Rgba([250, 245, 235, 255]));
+        for x in 0..40 {
+            for y in 0..40 {
+                tpl.put_pixel(x, y, Rgba([20, 40, 80, 128]));
+            }
+        }
+        let opts = RenderOptions {
+            pos_x_ratio: 0.5,
+            pos_y_ratio: 0.5,
+            font_size_ratio: 0.25,
+            max_text_width_ratio: 0.8,
+            text_color: [9, 9, 11],
+        };
+        let out_path = std::env::temp_dir().join("cert_gen_pdf_regression_test.pdf");
+        let names = vec!["陳曉明".to_string(), "Alex Lin".to_string()];
+        let mut progress_calls = Vec::new();
+        export_pdf(
+            &tpl,
+            &font,
+            &names,
+            &opts,
+            150.0,
+            &out_path,
+            &mut |cur, total| progress_calls.push((cur, total)),
+        )
+        .expect("export pdf");
+
+        let bytes = fs::read(&out_path).expect("read exported pdf");
+        let _ = fs::remove_file(&out_path);
+
+        assert_eq!(progress_calls, vec![(1, 2), (2, 2)]);
+        assert!(bytes.starts_with(b"%PDF-"));
+        let text = String::from_utf8_lossy(&bytes);
+        let compact: String = text.chars().filter(|c| !c.is_whitespace()).collect();
+        assert!(compact.contains("/Count2"), "expected 2 pages in PDF");
+        assert!(
+            compact.contains("/Subtype/Image"),
+            "expected Image XObject in PDF"
+        );
+        assert!(
+            compact.contains("/ColorSpace/DeviceRGB"),
+            "expected opaque DeviceRGB image color space"
+        );
+        assert!(compact.contains("/Width240"), "expected Width 240");
+        assert!(compact.contains("/Height120"), "expected Height 120");
+        assert!(
+            !compact.contains("/SMask<<"),
+            "PDF must not embed a direct SMask stream dictionary"
+        );
     }
 }
