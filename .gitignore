@@ -1,0 +1,21 @@
+# Rust build artifacts
+/target/
+/dist/
+
+# Local portable configuration
+config.json
+
+# Generated outputs & private user files
+output/
+certificates/
+*.zip
+*.pdf
+*.xlsx
+*.xls
+*.csv
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
