@@ -1,0 +1,262 @@
+use std::fs;
+use std::path::Path;
+
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+
+use crate::config::{AppConfig, OutputMode, DEFAULT_WINDOWS_FONT_PATH};
+use crate::io::sanitize_filename;
+
+/// File extension used for saved `cert-gen` project files.
+pub const PROJECT_FILE_EXT: &str = "certproj";
+
+/// Built-in layout preset shown in the Templates view and New Project Wizard.
+#[derive(Debug, Clone)]
+pub struct ProjectTemplate {
+    pub id: &'static str,
+    pub name: &'static str,
+    pub subtitle: &'static str,
+    pub description: &'static str,
+    pub pos_x_ratio: f32,
+    pub pos_y_ratio: f32,
+    pub font_size_ratio: f32,
+    pub max_text_width_ratio: f32,
+    pub text_color: [u8; 3],
+    pub output_mode: OutputMode,
+}
+
+/// Returns built-in certificate layout templates with non-IT friendly defaults.
+pub fn builtin_templates() -> Vec<ProjectTemplate> {
+    vec![
+        ProjectTemplate {
+            id: "event_landscape",
+            name: "活動參與證書",
+            subtitle: "橫式 A4 · 置中標準",
+            description: "適合講座、論壇、研討會與社區活動，姓名置於中央偏下位置。",
+            pos_x_ratio: 0.50,
+            pos_y_ratio: 0.52,
+            font_size_ratio: 0.065,
+            max_text_width_ratio: 0.72,
+            text_color: [32, 32, 32],
+            output_mode: OutputMode::Pdf,
+        },
+        ProjectTemplate {
+            id: "workshop_landscape",
+            name: "工作坊結業證書",
+            subtitle: "橫式 A4 · 深藍典雅",
+            description: "適合課程、培訓班與工作坊結業證明，預設深藍字色與較寬邊界。",
+            pos_x_ratio: 0.50,
+            pos_y_ratio: 0.48,
+            font_size_ratio: 0.060,
+            max_text_width_ratio: 0.76,
+            text_color: [22, 54, 102],
+            output_mode: OutputMode::Pdf,
+        },
+        ProjectTemplate {
+            id: "appreciation_portrait",
+            name: "感謝狀／表揚狀",
+            subtitle: "直式 A4 · 偏上抬頭",
+            description: "適合義工感謝狀、講師謝函與頒獎狀，姓名位置偏上方抬頭處。",
+            pos_x_ratio: 0.50,
+            pos_y_ratio: 0.36,
+            font_size_ratio: 0.055,
+            max_text_width_ratio: 0.70,
+            text_color: [68, 42, 18],
+            output_mode: OutputMode::Pdf,
+        },
+        ProjectTemplate {
+            id: "blank_custom",
+            name: "空白自由排版",
+            subtitle: "通用比例 · 自由拖曳",
+            description: "從中央預設位置開始，進入編輯器後可自由拖曳並匯出 ZIP 或 PDF。",
+            pos_x_ratio: 0.50,
+            pos_y_ratio: 0.50,
+            font_size_ratio: 0.060,
+            max_text_width_ratio: 0.75,
+            text_color: [32, 32, 32],
+            output_mode: OutputMode::Zip,
+        },
+    ]
+}
+
+/// Portable project file (`.certproj` JSON) storing all settings for one certificate batch.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ProjectFile {
+    pub project_name: String,
+    pub event_name: String,
+    pub template_preset_id: Option<String>,
+    pub template_path: Option<String>,
+    pub font_path: String,
+    pub output_dir: Option<String>,
+    pub participants_text: String,
+    pub pos_x_ratio: f32,
+    pub pos_y_ratio: f32,
+    pub font_size_ratio: f32,
+    pub max_text_width_ratio: f32,
+    pub text_color: [u8; 3],
+    pub output_mode: OutputMode,
+    pub dpi: f32,
+}
+
+impl Default for ProjectFile {
+    fn default() -> Self {
+        Self {
+            project_name: "未命名證書專案".to_string(),
+            event_name: String::new(),
+            template_preset_id: None,
+            template_path: None,
+            font_path: DEFAULT_WINDOWS_FONT_PATH.to_string(),
+            output_dir: None,
+            participants_text: String::new(),
+            pos_x_ratio: 0.50,
+            pos_y_ratio: 0.50,
+            font_size_ratio: 0.06,
+            max_text_width_ratio: 0.72,
+            text_color: [32, 32, 32],
+            output_mode: OutputMode::Pdf,
+            dpi: 300.0,
+        }
+    }
+}
+
+impl ProjectFile {
+    /// Creates a new project initialized from the user's current `AppConfig` defaults.
+    pub fn from_config_defaults(config: &AppConfig) -> Self {
+        Self {
+            font_path: config.font_path.clone(),
+            output_dir: config.output_dir.clone(),
+            pos_x_ratio: config.pos_x_ratio,
+            pos_y_ratio: config.pos_y_ratio,
+            font_size_ratio: config.font_size_ratio,
+            max_text_width_ratio: config.max_text_width_ratio,
+            text_color: config.text_color,
+            output_mode: config.output_mode,
+            dpi: config.dpi,
+            ..Default::default()
+        }
+    }
+
+    /// Applies a built-in layout template preset to this project.
+    pub fn apply_template(&mut self, tpl: &ProjectTemplate) {
+        self.template_preset_id = Some(tpl.id.to_string());
+        self.pos_x_ratio = tpl.pos_x_ratio;
+        self.pos_y_ratio = tpl.pos_y_ratio;
+        self.font_size_ratio = tpl.font_size_ratio;
+        self.max_text_width_ratio = tpl.max_text_width_ratio;
+        self.text_color = tpl.text_color;
+        self.output_mode = tpl.output_mode;
+    }
+
+    /// Clamps numeric fields to safe ranges.
+    pub fn sanitized(mut self) -> Self {
+        if self.project_name.trim().is_empty() {
+            self.project_name = "未命名證書專案".to_string();
+        }
+        self.pos_x_ratio = self.pos_x_ratio.clamp(0.0, 1.0);
+        self.pos_y_ratio = self.pos_y_ratio.clamp(0.0, 1.0);
+        self.font_size_ratio = self.font_size_ratio.clamp(0.01, 0.30);
+        self.max_text_width_ratio = self.max_text_width_ratio.clamp(0.10, 0.98);
+        if !self.dpi.is_finite() || self.dpi < 72.0 || self.dpi > 1200.0 {
+            self.dpi = 300.0;
+        }
+        self
+    }
+
+    /// Loads a `.certproj` file from disk.
+    pub fn load_from_path(path: &Path) -> Result<Self> {
+        let content = fs::read_to_string(path)
+            .with_context(|| format!("無法讀取專案檔：{}", path.display()))?;
+        let parsed: Self = serde_json::from_str(&content)
+            .with_context(|| format!("專案檔格式錯誤：{}", path.display()))?;
+        Ok(parsed.sanitized())
+    }
+
+    /// Saves this project as a pretty JSON `.certproj` file.
+    pub fn save_to_path(&self, path: &Path) -> Result<()> {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)
+                    .with_context(|| format!("無法建立專案資料夾：{}", parent.display()))?;
+            }
+        }
+        let json = serde_json::to_string_pretty(self).context("無法序列化專案檔")?;
+        fs::write(path, json).with_context(|| format!("無法儲存專案檔：{}", path.display()))?;
+        Ok(())
+    }
+
+    /// Returns a friendly output filename derived from `event_name` (or `certificates`).
+    pub fn suggested_output_filename(&self) -> String {
+        let base = if !self.event_name.trim().is_empty() {
+            sanitize_filename(&self.event_name)
+        } else {
+            "certificates".to_string()
+        };
+        let ext = match self.output_mode {
+            OutputMode::Pdf => "pdf",
+            OutputMode::Zip => "zip",
+        };
+        format!("{base}.{ext}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn project_file_round_trip_and_sanitize() {
+        let mut p = ProjectFile {
+            project_name: "   ".to_string(),
+            event_name: "2027 春季年會 / 工作坊".to_string(),
+            pos_x_ratio: 1.5,
+            pos_y_ratio: -0.2,
+            participants_text: "王小明\n陳大文".to_string(),
+            ..Default::default()
+        };
+        let tpl = &builtin_templates()[1];
+        p.apply_template(tpl);
+
+        let json = serde_json::to_string(&p).expect("serialize project");
+        let restored = serde_json::from_str::<ProjectFile>(&json)
+            .expect("deserialize project")
+            .sanitized();
+
+        assert_eq!(restored.project_name, "未命名證書專案");
+        assert_eq!(
+            restored.template_preset_id.as_deref(),
+            Some("workshop_landscape")
+        );
+        assert_eq!(restored.text_color, [22, 54, 102]);
+        assert_eq!(restored.participants_text, "王小明\n陳大文");
+    }
+
+    #[test]
+    fn suggested_output_filename_uses_sanitized_event_name() {
+        let p = ProjectFile {
+            event_name: "Annual Summit: 2027/01".to_string(),
+            output_mode: OutputMode::Pdf,
+            ..Default::default()
+        };
+        assert_eq!(p.suggested_output_filename(), "Annual Summit_ 2027_01.pdf");
+
+        let empty = ProjectFile {
+            event_name: "   ".to_string(),
+            output_mode: OutputMode::Zip,
+            ..Default::default()
+        };
+        assert_eq!(empty.suggested_output_filename(), "certificates.zip");
+    }
+
+    #[test]
+    fn builtin_templates_have_valid_normalized_ratios() {
+        let templates = builtin_templates();
+        assert!(templates.len() >= 3);
+        for t in templates {
+            assert!((0.0..=1.0).contains(&t.pos_x_ratio));
+            assert!((0.0..=1.0).contains(&t.pos_y_ratio));
+            assert!((0.01..=0.30).contains(&t.font_size_ratio));
+            assert!((0.10..=0.98).contains(&t.max_text_width_ratio));
+        }
+    }
+}
