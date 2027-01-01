@@ -47,6 +47,8 @@ pub struct AppConfig {
     pub output_mode: OutputMode,
     /// PDF export resolution in DPI.
     pub dpi: f32,
+    /// Recently opened `.certproj` project paths (most recent first, max 10).
+    pub recent_projects: Vec<String>,
 }
 
 impl Default for AppConfig {
@@ -62,6 +64,7 @@ impl Default for AppConfig {
             text_color: [32, 32, 32],
             output_mode: OutputMode::Pdf,
             dpi: 300.0,
+            recent_projects: Vec::new(),
         }
     }
 }
@@ -112,6 +115,19 @@ impl AppConfig {
         let json = serde_json::to_string_pretty(self).context("無法序列化設定檔")?;
         fs::write(path, json).context("無法寫入設定檔 config.json")?;
         Ok(())
+    }
+
+    /// Moves `path` to the front of `recent_projects` and caps the list at 10 items.
+    pub fn add_recent_project(&mut self, path: &Path) {
+        let path_str = path.to_string_lossy().to_string();
+        self.recent_projects.retain(|p| p != &path_str);
+        self.recent_projects.insert(0, path_str);
+        self.recent_projects.truncate(10);
+    }
+
+    /// Removes `path` from `recent_projects`.
+    pub fn remove_recent_project(&mut self, path: &str) {
+        self.recent_projects.retain(|p| p != path);
     }
 }
 

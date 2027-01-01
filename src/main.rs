@@ -3,6 +3,7 @@
 mod app;
 mod config;
 mod io;
+mod project;
 mod renderer;
 
 use app::CertGenApp;
