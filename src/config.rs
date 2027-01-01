@@ -76,6 +76,22 @@ pub struct AppConfig {
     pub dpi: f32,
     /// Recently opened `.certproj` project paths (most recent first, max 10).
     pub recent_projects: Vec<String>,
+    /// Show 10mm safe margin dashed guide on the workspace canvas.
+    #[serde(default = "default_true")]
+    pub show_safe_guides: bool,
+    /// Show corner crop marks outside the paper on the workspace canvas.
+    #[serde(default = "default_true")]
+    pub show_crop_marks: bool,
+    /// Show subtle dot grid mat on the workspace canvas background.
+    #[serde(default = "default_true")]
+    pub show_grid_mat: bool,
+    /// Show alignment crosshair and max text width guide while editing.
+    #[serde(default = "default_true")]
+    pub show_align_box: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 impl Default for AppConfig {
@@ -88,10 +104,14 @@ impl Default for AppConfig {
             pos_y_ratio: 0.5,
             font_size_ratio: 0.06,
             max_text_width_ratio: 0.72,
-            text_color: [32, 32, 32],
+            text_color: [9, 9, 11],
             output_mode: OutputMode::Pdf,
             dpi: 300.0,
             recent_projects: Vec::new(),
+            show_safe_guides: true,
+            show_crop_marks: true,
+            show_grid_mat: true,
+            show_align_box: true,
         }
     }
 }
